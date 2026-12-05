@@ -157,14 +157,17 @@ pub(crate) fn run_with_client<C: MetadataProvider>(
                 season,
                 episode,
                 episode_end,
-                ..
+                episode_title,
+                year,
             } => match resolve_episode(
                 &client,
                 EpisodeLookup {
                     series,
+                    year: *year,
                     season: *season,
                     episode: *episode,
                     episode_end: *episode_end,
+                    episode_title: episode_title.as_deref(),
                     batch,
                     series_id: args.series_id,
                     episode_api,
@@ -469,6 +472,73 @@ pub(crate) fn default_series_match_index(query: &str, matches: &[SeriesMatch]) -
         .unwrap_or(matches.len())
 }
 
+fn ordered_title_key(title: &str) -> String {
+    title
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn batch_series_candidates(
+    client: &impl MetadataProvider,
+    series: &str,
+    mut matches: Vec<SeriesMatch>,
+) -> Result<Vec<SeriesMatch>> {
+    let query = ordered_title_key(series);
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let is_exact = |candidate: &SeriesMatch| ordered_title_key(&candidate.name) == query;
+    if matches.iter().any(is_exact) {
+        matches.retain(is_exact);
+        return Ok(matches);
+    }
+
+    // Don't assume the first few results cover all possible aliases.
+    const MAX_ALIAS_LOOKUPS: usize = 5;
+    if matches.len() > MAX_ALIAS_LOOKUPS {
+        println!("  too many results to verify alternate series titles");
+        return Ok(Vec::new());
+    }
+
+    let mut alternate_matches = Vec::new();
+    for candidate in &matches {
+        let aliases = client
+            .series_aliases(candidate.id)
+            .context("alternate series title lookup failed")?;
+        if aliases
+            .iter()
+            .any(|alias| ordered_title_key(alias) == query)
+        {
+            alternate_matches.push(candidate.clone());
+        }
+    }
+    if !alternate_matches.is_empty() {
+        return Ok(alternate_matches);
+    }
+
+    matches.retain(|candidate| {
+        title_match_is_confident(series, &candidate.name)
+            && titles_share_word_order(&query, &ordered_title_key(&candidate.name))
+    });
+    Ok(matches)
+}
+
+fn titles_share_word_order(left: &str, right: &str) -> bool {
+    let (shorter, longer) = if left.split_whitespace().count() <= right.split_whitespace().count() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let mut remaining_words = longer.split_whitespace();
+    shorter
+        .split_whitespace()
+        .all(|word| remaining_words.any(|candidate| candidate == word))
+}
+
 pub(crate) fn title_tokens(title: &str) -> HashSet<String> {
     title
         .split(|character: char| !character.is_alphanumeric())
@@ -506,6 +576,7 @@ pub(crate) fn force_episode(g: Guess) -> Guess {
             season: 1,
             episode: 1,
             episode_end: None,
+            episode_title: None,
             year,
         },
     }
@@ -527,6 +598,7 @@ pub(crate) fn print_guess(path: &Path, guess: &Guess) {
             episode,
             episode_end,
             year,
+            ..
         } => {
             let episode_label = episode_end
                 .map(|end| format!("E{episode:02}-E{end:02}"))
@@ -627,9 +699,11 @@ pub(crate) fn print_series_search(
 
 pub(crate) struct EpisodeLookup<'a> {
     series: &'a str,
+    year: Option<u32>,
     season: u32,
     episode: u32,
     episode_end: Option<u32>,
+    episode_title: Option<&'a str>,
     batch: bool,
     series_id: Option<u64>,
     episode_api: EpisodeApi,
@@ -642,16 +716,18 @@ pub(crate) fn resolve_episode(
 ) -> Result<Option<(SeriesMatch, String)>> {
     let EpisodeLookup {
         series,
+        year,
         season,
         episode,
         episode_end,
+        episode_title,
         batch,
         series_id,
         episode_api,
         series_mappings,
     } = request;
     let series_id = series_id.or(series_mapping_id(series_mappings, series, episode_api)?);
-    let chosen = if let Some(series_id) = series_id {
+    let (chosen, matched_season) = if let Some(series_id) = series_id {
         let chosen = client
             .series_by_id(series_id)
             .context("series ID lookup failed")?
@@ -669,30 +745,35 @@ pub(crate) fn resolve_episode(
                 .map(|year| year.to_string())
                 .unwrap_or_else(|| "?".to_string())
         );
-        chosen
+        (chosen, None)
     } else {
-        let matches = client
+        let mut matches = client
             .search_series(series)
             .context("series search failed")?;
+        if let (true, Some(expected_year)) = (batch, year) {
+            matches.retain(|candidate| candidate.first_air_year == Some(expected_year));
+        }
         if matches.is_empty() {
             println!("{}", style("  no series matches found").yellow());
             return Ok(None);
         }
         if batch {
-            let candidate = &matches[0];
-            if !title_match_is_confident(series, &candidate.name) {
+            let mut candidates = batch_series_candidates(client, series, matches)?;
+            if candidates.len() == 1 {
+                (candidates.remove(0), None)
+            } else if let Some((candidate, episodes)) =
+                break_series_tie(client, candidates, season, episode, episode_title)?
+            {
+                println!("  matched the episode title to {}", candidate.name);
+                (candidate, Some(episodes))
+            } else {
                 println!(
-                    "{} batch mode rejected uncertain match: {} ({})",
+                    "{} batch mode could not identify a unique series for {:?}",
                     style("  skipped:").yellow().bold(),
-                    candidate.name,
-                    candidate
-                        .first_air_year
-                        .map(|year| year.to_string())
-                        .unwrap_or_else(|| "?".to_string())
+                    series
                 );
                 return Ok(None);
             }
-            matches.into_iter().next().unwrap()
         } else {
             let labels: Vec<String> = matches
                 .iter()
@@ -709,7 +790,7 @@ pub(crate) fn resolve_episode(
             if idx >= matches.len() {
                 return Ok(None);
             }
-            matches.into_iter().nth(idx).unwrap()
+            (matches.into_iter().nth(idx).unwrap(), None)
         }
     };
 
@@ -719,9 +800,12 @@ pub(crate) fn resolve_episode(
             "multi-episode range E{episode:02}-E{final_episode:02} exceeds the 10-episode safety limit"
         );
     }
-    let season_episodes = client
-        .season_episodes(chosen.id, season)
-        .context("season lookup failed")?;
+    let season_episodes = match matched_season {
+        Some(episodes) => episodes,
+        None => client
+            .season_episodes(chosen.id, season)
+            .context("season lookup failed")?,
+    };
     let today = current_utc_date();
     if let Some(reason) =
         requested_episode_metadata_issue(&season_episodes, episode, final_episode, &today)
@@ -756,6 +840,45 @@ pub(crate) fn resolve_episode(
         titles.push(title);
     }
     Ok(Some((chosen, titles.join(" + "))))
+}
+
+fn break_series_tie(
+    client: &impl MetadataProvider,
+    candidates: Vec<SeriesMatch>,
+    season: u32,
+    episode: u32,
+    episode_title: Option<&str>,
+) -> Result<Option<(SeriesMatch, Vec<SeasonEpisode>)>> {
+    let Some(title) = episode_title else {
+        return Ok(None);
+    };
+    const MAX_TIE_LOOKUPS: usize = 5;
+    if !(2..=MAX_TIE_LOOKUPS).contains(&candidates.len()) {
+        return Ok(None);
+    }
+
+    let query = ordered_title_key(title);
+    let mut matched = None;
+    for candidate in candidates {
+        let episodes = client
+            .season_episodes(candidate.id, season)
+            .context("season lookup failed while comparing series matches")?;
+        let Some(title) = episodes
+            .iter()
+            .find(|entry| entry.episode_number == episode)
+            .map(|entry| ordered_title_key(&entry.name))
+            .filter(|title| !title.is_empty() && *title != format!("episode {episode}"))
+        else {
+            return Ok(None);
+        };
+        if title == query {
+            if matched.is_some() {
+                return Ok(None);
+            }
+            matched = Some((candidate, episodes));
+        }
+    }
+    Ok(matched)
 }
 
 pub(crate) fn series_mapping_id(

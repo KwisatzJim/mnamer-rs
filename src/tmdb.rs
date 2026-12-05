@@ -26,6 +26,7 @@ pub(crate) trait MetadataProvider {
     fn search_movie(&self, title: &str, year: Option<u32>) -> Result<Vec<MovieMatch>>;
     fn search_series(&self, name: &str) -> Result<Vec<SeriesMatch>>;
     fn series_by_id(&self, series_id: u64) -> Result<Option<SeriesMatch>>;
+    fn series_aliases(&self, series_id: u64) -> Result<Vec<String>>;
     fn season_episodes(&self, series_id: u64, season: u32) -> Result<Vec<SeasonEpisode>>;
 }
 
@@ -38,6 +39,9 @@ impl MetadataProvider for TmdbClient {
     }
     fn series_by_id(&self, series_id: u64) -> Result<Option<SeriesMatch>> {
         TmdbClient::series_by_id(self, series_id)
+    }
+    fn series_aliases(&self, series_id: u64) -> Result<Vec<String>> {
+        TmdbClient::series_aliases(self, series_id)
     }
     fn season_episodes(&self, series_id: u64, season: u32) -> Result<Vec<SeasonEpisode>> {
         TmdbClient::season_episodes(self, series_id, season)
@@ -82,6 +86,16 @@ struct RawSeries {
     name: String,
     #[serde(default)]
     first_air_date: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawSeriesAliases {
+    results: Vec<RawAlternateTitle>,
+}
+
+#[derive(Deserialize)]
+struct RawAlternateTitle {
+    title: String,
 }
 
 #[derive(Deserialize)]
@@ -159,6 +173,24 @@ impl TmdbClient {
                 name: s.name,
                 first_air_year: s.first_air_date.as_deref().and_then(Self::year_from_date),
             })
+            .collect())
+    }
+
+    pub(crate) fn series_aliases(&self, series_id: u64) -> Result<Vec<String>> {
+        let request = self
+            .http
+            .get(format!("{BASE_URL}/tv/{series_id}/alternative_titles"))
+            .query(&[("api_key", self.api_key.as_str())]);
+        let response = self.send_with_retry(request)?;
+        Self::check_status(&response)?;
+        let aliases: RawSeriesAliases = response
+            .json()
+            .map_err(redact_request_url)
+            .context("failed to parse TMDb alternate series titles")?;
+        Ok(aliases
+            .results
+            .into_iter()
+            .map(|alias| alias.title)
             .collect())
     }
 

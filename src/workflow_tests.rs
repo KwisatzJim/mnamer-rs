@@ -29,12 +29,65 @@ impl MetadataProvider for Metadata {
         }])
     }
     fn search_series(&self, name: &str) -> Result<Vec<SeriesMatch>> {
-        Ok(vec![SeriesMatch {
+        let current = SeriesMatch {
             id: 1,
             name: name.into(),
             first_air_year: Some(2026),
-        }])
+        };
+        if name == "Alice" {
+            return Ok(vec![
+                SeriesMatch {
+                    id: 2,
+                    name: name.into(),
+                    first_air_year: Some(1976),
+                },
+                current,
+            ]);
+        }
+        if name == "One Two Three Four Five" {
+            return Ok(vec![
+                SeriesMatch {
+                    id: 3,
+                    name: "Five Four Three Two One".into(),
+                    first_air_year: Some(2026),
+                },
+                current,
+            ]);
+        }
+        if name == "A Very Long Regional Name" {
+            return Ok(vec![
+                SeriesMatch {
+                    name: "A Very Long Name".into(),
+                    ..current.clone()
+                },
+                SeriesMatch {
+                    id: 4,
+                    name: "Original Series".into(),
+                    ..current
+                },
+            ]);
+        }
+        if name == "Love And War" {
+            return Ok(vec![SeriesMatch {
+                name: "War and Love".into(),
+                ..current
+            }]);
+        }
+        if name == "One Two Three Four" {
+            return Ok(vec![SeriesMatch {
+                name: "One Two Three Four Five".into(),
+                ..current
+            }]);
+        }
+        Ok(vec![current])
     }
+    fn series_aliases(&self, id: u64) -> Result<Vec<String>> {
+        Ok(match id {
+            4 => vec!["A Very Long Regional Name".into()],
+            _ => Vec::new(),
+        })
+    }
+
     fn series_by_id(&self, series_id: u64) -> Result<Option<SeriesMatch>> {
         Ok((series_id == 1).then(|| SeriesMatch {
             id: series_id,
@@ -42,12 +95,14 @@ impl MetadataProvider for Metadata {
             first_air_year: Some(2026),
         }))
     }
-    fn season_episodes(&self, _: u64, _: u32) -> Result<Vec<SeasonEpisode>> {
+    fn season_episodes(&self, series_id: u64, _: u32) -> Result<Vec<SeasonEpisode>> {
         Ok((1..=10)
             .map(|episode_number| SeasonEpisode {
                 episode_number,
                 name: if self.incomplete_season && episode_number == 4 {
                     "Episode 4".into()
+                } else if series_id == 2 && episode_number == 1 {
+                    "Pilot".into()
                 } else {
                     format!("Title {episode_number}")
                 },
@@ -99,6 +154,113 @@ fn placeholder_title_is_accepted_and_can_be_updated_by_a_later_run() {
         b"episode"
     );
     assert_eq!(f.records()[0]["status"], "renamed");
+}
+
+#[test]
+fn batch_episode_lookup_requires_the_year_in_the_filename() {
+    let f = Fixture::new();
+    let matching = "Alice 2026 S01E01 The Cabbage Fairy.mkv";
+    let unmatched = "Alice 2025 S01E01.mkv";
+    f.write(matching, b"2026 episode");
+    f.write(unmatched, b"unmatched episode");
+
+    f.run(
+        &[
+            "--format-episode",
+            "{series} ({year}) - S{season}E{episode_range} - {episode_title}{ext}",
+        ],
+        &[matching, unmatched],
+    )
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read(f.path("Alice (2026) - S01E01 - Title 1.mkv")).unwrap(),
+        b"2026 episode"
+    );
+    assert_eq!(
+        std::fs::read(f.path(unmatched)).unwrap(),
+        b"unmatched episode"
+    );
+    assert!(f
+        .records()
+        .iter()
+        .any(|record| record["status"] == "skipped"));
+}
+
+#[test]
+fn batch_prefers_ordered_exact_match_over_first_fuzzy_result() {
+    let f = Fixture::new();
+    let source = "One Two Three Four Five S01E01.mkv";
+    f.write(source, b"episode");
+
+    f.run(&[], &[source]).unwrap();
+
+    assert!(f
+        .path("One Two Three Four Five - S01E01 - Title 1.mkv")
+        .exists());
+}
+
+#[test]
+fn batch_word_overlap_preserves_word_order() {
+    let f = Fixture::new();
+    let reordered = "Love.and.War.S01E01.mkv";
+    let partial = "One.Two.Three.Four.S01E01.mkv";
+    f.write(reordered, b"unmatched");
+    f.write(partial, b"matched");
+
+    f.run(&[], &[reordered, partial]).unwrap();
+
+    assert!(f.path(reordered).exists());
+    assert!(f
+        .path("One Two Three Four Five - S01E01 - Title 1.mkv")
+        .exists());
+}
+
+#[test]
+fn batch_skips_same_title_series_without_a_year_or_episode_title() {
+    let f = Fixture::new();
+    let source = "Alice S01E01.mkv";
+    f.write(source, b"episode");
+
+    f.run(&[], &[source]).unwrap();
+
+    assert!(f.path(source).exists());
+    assert_eq!(f.records()[0]["status"], "skipped");
+}
+
+#[test]
+fn batch_prefers_a_provider_alias_over_word_overlap() {
+    let f = Fixture::new();
+    let source = "A Very Long Regional Name 2026 S01E01.mkv";
+    f.write(source, b"episode");
+
+    f.run(&[], &[source]).unwrap();
+
+    assert!(f.path("Original Series - S01E01 - Title 1.mkv").exists());
+}
+
+#[test]
+fn batch_uses_episode_title_only_when_it_resolves_the_series_tie() {
+    let f = Fixture::new();
+    let matching = "Alice.S01E01.Pilot.1080p.mkv";
+    let tied = "Alice.S01E02.Title.2.1080p.mkv";
+    let translated = "Alice.S01E01.La.Fée.aux.Choux.1080p.mkv";
+    for source in [matching, tied, translated] {
+        f.write(source, b"episode");
+    }
+
+    f.run(
+        &[
+            "--format-episode",
+            "{series} ({year}) - S{season}E{episode_range} - {episode_title}{ext}",
+        ],
+        &[matching, tied, translated],
+    )
+    .unwrap();
+
+    assert!(f.path("Alice (1976) - S01E01 - Pilot.mkv").exists());
+    assert!(f.path(tied).exists());
+    assert!(f.path(translated).exists());
 }
 
 #[test]

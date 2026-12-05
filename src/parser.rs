@@ -12,6 +12,7 @@ pub enum Guess {
         season: u32,
         episode: u32,
         episode_end: Option<u32>,
+        episode_title: Option<String>,
         year: Option<u32>,
     },
 }
@@ -44,8 +45,8 @@ static SEASON_EPISODE_X: Lazy<Regex> =
 static SEASON_EPISODE_WORDS: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\bseason[\s._-]*(\d{1,2})[\s._-]+episode[\s._-]*(\d{1,3})\b").unwrap()
 });
-// standalone 4-digit year, 1900-2099, usually in parens/brackets or bounded by separators
-static YEAR: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap());
+// A release year follows the title, optionally inside parentheses or brackets.
+static YEAR: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ (\[]((?:19|20)\d{2})$").unwrap());
 
 // tags to strip once we know where the "junk" starts (resolution, codec, source, etc)
 static JUNK_TAGS: Lazy<Regex> = Lazy::new(|| {
@@ -65,6 +66,12 @@ static JUNK_TAGS: Lazy<Regex> = Lazy::new(|| {
     .unwrap()
 });
 
+// Only unambiguous technical tags mark the end of an episode title.
+static EPISODE_RELEASE_TAGS: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\b(?:480p|720p|1080p|2160p|web[ -]?dl|webrip|bluray|bdrip|hdtv|[hx][ -]?26[45]|hevc)\b")
+        .unwrap()
+});
+
 /// Replace common filename separators (dots, underscores, extra dashes) with spaces
 /// so parsing/regexes work on "words" rather than raw scene-style tokens.
 fn normalize_separators(stem: &str) -> String {
@@ -79,6 +86,17 @@ fn strip_junk(s: &str) -> String {
     let cut = JUNK_TAGS.split(s).next().unwrap_or(s);
     cut.trim_matches(|c: char| matches!(c, '-' | ' ' | '.' | '(' | ')' | '[' | ']' | '{' | '}'))
         .to_string()
+}
+
+fn title_and_year(raw: &str) -> (String, Option<u32>) {
+    let cleaned = strip_junk(raw);
+    if let Some(captures) = YEAR.captures(&cleaned) {
+        let title = clean_title(&cleaned[..captures.get(0).unwrap().start()]);
+        if !title.is_empty() {
+            return (title, captures[1].parse().ok());
+        }
+    }
+    (clean_title(&cleaned), None)
 }
 
 fn clean_title(raw: &str) -> String {
@@ -230,15 +248,7 @@ fn parse_guess(stem: &str) -> Guess {
     }
 
     // Otherwise treat as a movie
-    let year = YEAR
-        .captures(&normalized)
-        .and_then(|c| c[1].parse::<u32>().ok());
-    let title_part = if let Some(m) = YEAR.find(&normalized) {
-        &normalized[..m.start()]
-    } else {
-        &normalized[..]
-    };
-    let title = clean_title(&strip_junk(title_part));
+    let (title, year) = title_and_year(&normalized);
 
     Guess::Movie {
         title: if title.is_empty() {
@@ -258,16 +268,18 @@ fn build_episode(
     episode_end: Option<u32>,
 ) -> Guess {
     let idx = normalized.find(marker).unwrap_or(normalized.len());
-    let series_part = &normalized[..idx];
-    let year = YEAR
-        .captures(series_part)
-        .and_then(|c| c[1].parse::<u32>().ok());
-    let series_part = if let Some(m) = YEAR.find(series_part) {
-        &series_part[..m.start()]
-    } else {
-        series_part
-    };
-    let series = clean_title(&strip_junk(series_part));
+    let (series, year) = title_and_year(&normalized[..idx]);
+    let tail = &normalized[idx + marker.len()..];
+    let episode_title = EPISODE_RELEASE_TAGS
+        .split(tail)
+        .next()
+        .unwrap_or(tail)
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '[' | '('))
+        .to_owned();
+    let episode_title = (episode_end.is_none()
+        && !GENERATED_PLACEHOLDER_TITLE.is_match(&episode_title)
+        && strip_junk(&episode_title).chars().any(char::is_alphabetic))
+    .then_some(episode_title);
     Guess::Episode {
         series: if series.is_empty() {
             normalized.trim().to_string()
@@ -277,6 +289,7 @@ fn build_episode(
         season,
         episode,
         episode_end: episode_end.filter(|end| *end > episode),
+        episode_title,
         year,
     }
 }
@@ -348,7 +361,38 @@ mod tests {
                 season: 5,
                 episode: 14,
                 episode_end: None,
+                episode_title: Some("Ozymandias".into()),
                 year: None
+            }
+        );
+    }
+
+    #[test]
+    fn episode_title_keeps_words_that_can_also_be_release_tags() {
+        let guess = parse_filename("Show.S01E01.The.Web.1080p.WEB-DL").unwrap();
+        assert!(matches!(
+            guess,
+            Guess::Episode { episode_title: Some(title), .. } if title == "The Web"
+        ));
+    }
+
+    #[test]
+    fn preserves_numeric_titles_and_extracts_only_the_trailing_release_year() {
+        for (filename, expected_year) in [
+            ("1923.S01E01", None),
+            ("1923 (2022) S01E01", Some(2022)),
+            ("1923.2022.S01E01", Some(2022)),
+        ] {
+            assert!(matches!(
+                parse_filename(filename).unwrap(),
+                Guess::Episode { series, year, .. } if series == "1923" && year == expected_year
+            ));
+        }
+        assert_eq!(
+            parse_filename("2001.A.Space.Odyssey.1968.1080p").unwrap(),
+            Guess::Movie {
+                title: "2001 A Space Odyssey".into(),
+                year: Some(1968)
             }
         );
     }
@@ -363,6 +407,7 @@ mod tests {
                 season: 3,
                 episode: 5,
                 episode_end: None,
+                episode_title: Some("Business School".into()),
                 year: None
             }
         );
@@ -378,6 +423,7 @@ mod tests {
                 season: 2,
                 episode: 1,
                 episode_end: None,
+                episode_title: None,
                 year: None
             }
         );
@@ -405,6 +451,7 @@ mod tests {
                 season: 1,
                 episode: 3,
                 episode_end: Some(4),
+                episode_title: None,
                 year: None,
             }
         );
@@ -443,6 +490,7 @@ mod tests {
                 season: 2,
                 episode: 4,
                 episode_end: None,
+                episode_title: None,
                 year: None,
             }
         );
@@ -465,6 +513,7 @@ mod tests {
                 season: 2,
                 episode: 22,
                 episode_end: None,
+                episode_title: None,
                 year: None,
             }
         );

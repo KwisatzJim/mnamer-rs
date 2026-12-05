@@ -39,6 +39,13 @@ impl MetadataProvider for MetadataClient {
         }
     }
 
+    fn series_aliases(&self, series_id: u64) -> Result<Vec<String>> {
+        match self.episode_api {
+            EpisodeApi::Tmdb => self.tmdb()?.series_aliases(series_id),
+            EpisodeApi::Tvmaze => self.tvmaze.series_aliases(series_id),
+        }
+    }
+
     fn series_by_id(&self, series_id: u64) -> Result<Option<SeriesMatch>> {
         match self.episode_api {
             EpisodeApi::Tmdb => self.tmdb()?.series_by_id(series_id),

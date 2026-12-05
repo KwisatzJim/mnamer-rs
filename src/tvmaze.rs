@@ -25,6 +25,11 @@ struct RawShow {
 }
 
 #[derive(Deserialize)]
+struct RawAlias {
+    name: String,
+}
+
+#[derive(Deserialize)]
 struct RawEpisode {
     season: u32,
     number: Option<u32>,
@@ -65,6 +70,16 @@ impl TvmazeClient {
                     .and_then(Self::year_from_date),
             })
             .collect())
+    }
+
+    pub(crate) fn series_aliases(&self, series_id: u64) -> Result<Vec<String>> {
+        let request = self.http.get(format!("{BASE_URL}/shows/{series_id}/akas"));
+        let response = self.send_with_retry(request)?;
+        Self::check_status(&response)?;
+        let aliases: Vec<RawAlias> = response
+            .json()
+            .context("failed to parse TVmaze show aliases")?;
+        Ok(aliases.into_iter().map(|alias| alias.name).collect())
     }
 
     pub(crate) fn series_by_id(&self, series_id: u64) -> Result<Option<SeriesMatch>> {

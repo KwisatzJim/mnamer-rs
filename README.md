@@ -155,7 +155,7 @@ mnamer-rs --log rename-report.jsonl --recursive ~/Downloads/media
 # Rename matching .srt/.ass/.ssa/.sub/.vtt subtitle files with each video
 mnamer-rs --subtitles --recursive ~/Downloads/media
 
-# Non-interactive: accept the top TMDb match only when the title/year is confident
+# Non-interactive: rename only when the provider match is confident
 mnamer-rs --batch --recursive ~/Downloads/media
 
 # Just show the parsed guess (title/year/season/episode) — no network calls
@@ -210,6 +210,12 @@ record is flushed immediately, though this is not a guarantee against power loss
    to copy the correct value into `--series-id` or `series_mappings`.
    If the provider returns only uncertain title matches, the picker defaults to
    `Skip this file` rather than placing a likely-wrong show under the cursor.
+   Television batch matching checks the year when present and prefers an
+   exact title across the returned results. When no exact title matches, it
+   checks provider aliases before using word overlap. Among tied candidates,
+   a unique exact episode title can resolve a single episode. Larger groups
+   that require more than five alias or season lookups, and ties without
+   enough metadata, are left for manual review.
 4. **Rename** — `src/rename.rs` renders your template, sanitizes illegal
    filename characters, and `src/operations.rs` performs the move (falling back to
    copy+delete if `--output-dir` is on a different filesystem).
@@ -251,7 +257,9 @@ changes to your shell configuration are performed.
 
 With `--subtitles`, subtitle inputs from wildcards or directory scans are reported
 separately from videos. Matching subtitles are considered with their video's
-rename; unmatched subtitles are left untouched with an explanatory warning.
+rename. A sidecar must share the full video stem, optionally followed by a
+recognized language tag and subtitle flags such as `forced`, `sdh`, or `cc`.
+Unmatched subtitles are left untouched with an explanatory warning.
 Matching requires the same directory and the video's complete original filename
 stem, optionally followed by suffixes such as `.en.forced` before `.srt`.
 These discovery messages do not mean a rename succeeded; the later apply results
