@@ -19,6 +19,8 @@ pub struct FileConfig {
     pub batch: Option<bool>,
     #[serde(default)]
     pub series_mappings: Vec<SeriesMapping>,
+    #[serde(default)]
+    pub episode_corrections: Vec<EpisodeCorrection>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -26,6 +28,17 @@ pub struct SeriesMapping {
     pub title: String,
     pub episode_api: EpisodeApi,
     pub series_id: u64,
+}
+
+/// An exact filename correction supplied by the user, independent of provider numbering.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpisodeCorrection {
+    pub source_stem: String,
+    pub series: String,
+    pub season: u32,
+    pub episode: u32,
+    pub episode_title: String,
 }
 
 /// Always ~/.config/mnamer-rs/config.toml, on every platform (including

@@ -218,7 +218,11 @@ record is flushed immediately, though this is not a guarantee against power loss
    enough metadata, are left for manual review.
 4. **Rename** — `src/rename.rs` renders your template, sanitizes illegal
    filename characters, and `src/operations.rs` performs the move (falling back to
-   copy+delete if `--output-dir` is on a different filesystem).
+   copy+delete if `--output-dir` is on a different filesystem). Case-only renames on
+   supported case-insensitive filesystems use a private temporary directory.
+   If rollback is blocked, the error reports where the original file was retained.
+   Rollback checks file identity using the device and inode, and uses creation
+   time when the filesystem provides it.
 
 `src/main.rs` is only the command-line entry point. `src/workflow.rs` coordinates
 the stages, `src/scanning.rs` collects inputs and matches subtitles,
@@ -272,6 +276,36 @@ or that every file was restored; the reason includes any reported rollback error
 Skipped and failed summary counts include the group's planned subtitles, just as
 successful rename counts already do. This does not add log entries for unmatched
 subtitles or subtitles whose video never reached the rename-planning stage.
+
+## Saved episode corrections
+
+When a provider uses different episode numbers from your library, save an exact
+correction in your config. This explicitly supplies the title and output numbers
+and bypasses metadata lookup for that file in both batch and interactive mode:
+
+```toml
+[[episode_corrections]]
+source_stem = "Frontline.S44E09.Scammed"
+series = "Frontline"
+season = 2026
+episode = 9
+episode_title = "Scammed"
+```
+
+`source_stem` is the exact filename without its extension (case-sensitive).
+The corrected output also matches the rule on later runs with the same filename
+template. Other filenames continue through the normal metadata lookup. Conflicting
+corrections fail without renaming. These rules describe single episodes; they do
+not infer conversions for other seasons or episodes. `--parse-only` still reports
+the original filename's numbers without applying corrections.
+
+Four-digit year seasons from 1900 through 2099 are supported in `S2026E09` form.
+Your episode template controls capitalization. A ready-to-test Frontline example
+with lowercase `s` and `e` is in [docs/examples/frontline.toml](docs/examples/frontline.toml):
+
+```sh
+mnamer-rs --config docs/examples/frontline.toml --batch --dry-run "Frontline.S44E09.Scammed.mkv"
+```
 
 ## Ambiguous episode numbers
 

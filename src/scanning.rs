@@ -141,7 +141,9 @@ pub(crate) fn collect_files(
     for target in &args.targets {
         if target.is_file() {
             if has_media_extension(target, &exts) {
-                out.push(target.clone());
+                let exact = crate::operations::exact_input_spelling(target)
+                    .unwrap_or_else(|_| target.clone());
+                out.push(exact);
             } else if args.subtitles && is_subtitle(target) {
                 subtitle_inputs.push(target.clone());
             } else {

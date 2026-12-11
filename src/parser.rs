@@ -19,12 +19,14 @@ pub enum Guess {
 
 // S01E02, S1E2, s01.e02
 static SEASON_EPISODE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)\bS(\d{1,2})[\s._-]?E(\d{1,3})(?:[\s._-]?E(\d{1,3}))?\b").unwrap()
+    Regex::new(r"(?i)\bS(19\d{2}|20\d{2}|\d{1,2})[\s._-]?E(\d{1,3})(?:[\s._-]?E(\d{1,3}))?\b")
+        .unwrap()
 });
 // Four or more episode digits are ambiguous (for example, E0304).
 // Check before parsing so a valid prefix cannot hide an invalid second episode.
-static AMBIGUOUS_EPISODE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)\bS\d{1,2}[\s._-]?E(?:\d+[\s._-]?E)*\d{4,}\b").unwrap());
+static AMBIGUOUS_EPISODE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\bS(?:19\d{2}|20\d{2}|\d{1,2})[\s._-]?E(?:\d+[\s._-]?E)*\d{4,}\b").unwrap()
+});
 static EPISODE_SEQUENCE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)\bS([0-9]+)[\s._-]?E([0-9]+)((?:[\s._-]?E[0-9]+)*)\b").unwrap());
 static SEQUENCE_END: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)E([0-9]+)").unwrap());
@@ -150,7 +152,9 @@ fn validate_episode_sequence(normalized: &str) -> anyhow::Result<()> {
         anyhow::bail!("multiple season/episode markers are unsupported; use one same-season range such as S01E03-E04; file left unchanged");
     }
     if let Some(caps) = markers.first() {
-        let season = caps[1].parse::<u32>().ok().filter(|_| caps[1].len() <= 2);
+        let season = caps[1].parse::<u32>().ok().filter(|year| {
+            caps[1].len() <= 2 || (caps[1].len() == 4 && (1900..=2099).contains(year))
+        });
         let start = caps[2].parse::<u32>().ok().filter(|_| caps[2].len() <= 3);
         let ends: Vec<_> = SEQUENCE_END.captures_iter(&caps[3]).collect();
         if season.is_none() || start.is_none() || ends.len() > 1 {
@@ -395,6 +399,33 @@ mod tests {
                 year: Some(1968)
             }
         );
+    }
+
+    #[test]
+    fn parses_year_based_season() {
+        for name in [
+            "Frontline.s2026e09.Scammed",
+            "Frontline - s2026e09 - Scammed",
+        ] {
+            assert_eq!(
+                parse_filename(name).unwrap(),
+                Guess::Episode {
+                    series: "Frontline".to_string(),
+                    season: 2026,
+                    episode: 9,
+                    episode_end: None,
+                    episode_title: Some("Scammed".into()),
+                    year: None,
+                }
+            );
+        }
+        for name in [
+            "Frontline.S2026E0304",
+            "Frontline.S2026E09E08",
+            "Frontline.S1234E09",
+        ] {
+            assert!(parse_filename(name).is_err(), "{name}");
+        }
     }
 
     #[test]

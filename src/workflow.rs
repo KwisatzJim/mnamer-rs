@@ -1,7 +1,7 @@
 use crate::cli::{self, Args, EpisodeApi, MediaType};
 use crate::metadata::MetadataClient;
 use crate::model::RenamePlan;
-use crate::operations::apply_rename_group;
+use crate::operations::{apply_rename_group, group_conflict};
 use crate::parser::Guess;
 use crate::quality::{count_destinations, duplicate_destination_key, select_preferred_sources};
 use crate::report::RunLog;
@@ -127,79 +127,99 @@ pub(crate) fn run_with_client<C: MetadataProvider>(
             MediaType::Auto => guess,
         };
 
-        let target_name = match &guess {
-            Guess::Movie { title, year } => match resolve_movie(&client, title, *year, batch) {
-                Err(error) => {
-                    eprintln!("{} {error:#}", style("  failed:").red().bold());
-                    log.record(f, None, "failed", &format!("{error:#}"))?;
-                    failed += 1;
-                    continue;
-                }
-                Ok(Some(m)) => rename::render_movie(
-                    &format_movie,
-                    &rename::MovieVars {
-                        title: &m.title,
-                        year: m.year,
-                        ext,
-                    },
-                    lower,
-                    scene,
-                ),
-                Ok(None) => {
-                    println!("{}", style("  skipped (no match chosen)").yellow());
-                    log.record(f, None, "skipped", "no movie match chosen")?;
-                    skipped += 1;
-                    continue;
-                }
-            },
-            Guess::Episode {
-                series,
-                season,
-                episode,
-                episode_end,
-                episode_title,
-                year,
-            } => match resolve_episode(
-                &client,
-                EpisodeLookup {
-                    series,
-                    year: *year,
-                    season: *season,
-                    episode: *episode,
-                    episode_end: *episode_end,
-                    episode_title: episode_title.as_deref(),
-                    batch,
-                    series_id: args.series_id,
-                    episode_api,
-                    series_mappings: &cfg.series_mappings,
+        let correction = saved_episode_correction(
+            &cfg.episode_corrections,
+            stem,
+            ext,
+            &format_episode,
+            lower,
+            scene,
+        );
+        let target_name = match correction {
+            Err(error) => {
+                eprintln!("{} {error:#}", style("  failed:").red().bold());
+                log.record(f, None, "failed", &format!("{error:#}"))?;
+                failed += 1;
+                continue;
+            }
+            Ok(Some(name)) if matches!(guess, Guess::Episode { .. }) => {
+                println!("  using saved episode correction (no metadata lookup)");
+                name
+            }
+            _ => match &guess {
+                Guess::Movie { title, year } => match resolve_movie(&client, title, *year, batch) {
+                    Err(error) => {
+                        eprintln!("{} {error:#}", style("  failed:").red().bold());
+                        log.record(f, None, "failed", &format!("{error:#}"))?;
+                        failed += 1;
+                        continue;
+                    }
+                    Ok(Some(m)) => rename::render_movie(
+                        &format_movie,
+                        &rename::MovieVars {
+                            title: &m.title,
+                            year: m.year,
+                            ext,
+                        },
+                        lower,
+                        scene,
+                    ),
+                    Ok(None) => {
+                        println!("{}", style("  skipped (no match chosen)").yellow());
+                        log.record(f, None, "skipped", "no movie match chosen")?;
+                        skipped += 1;
+                        continue;
+                    }
                 },
-            ) {
-                Err(error) => {
-                    eprintln!("{} {error:#}", style("  failed:").red().bold());
-                    log.record(f, None, "failed", &format!("{error:#}"))?;
-                    failed += 1;
-                    continue;
-                }
-                Ok(Some((s, ep_title))) => rename::render_episode(
-                    &format_episode,
-                    &rename::EpisodeVars {
-                        series: &s.name,
-                        year: s.first_air_year,
+                Guess::Episode {
+                    series,
+                    season,
+                    episode,
+                    episode_end,
+                    episode_title,
+                    year,
+                } => match resolve_episode(
+                    &client,
+                    EpisodeLookup {
+                        series,
+                        year: *year,
                         season: *season,
                         episode: *episode,
                         episode_end: *episode_end,
-                        episode_title: &ep_title,
-                        ext,
+                        episode_title: episode_title.as_deref(),
+                        batch,
+                        series_id: args.series_id,
+                        episode_api,
+                        series_mappings: &cfg.series_mappings,
                     },
-                    lower,
-                    scene,
-                ),
-                Ok(None) => {
-                    println!("{}", style("  skipped (no match chosen)").yellow());
-                    log.record(f, None, "skipped", "no series match chosen")?;
-                    skipped += 1;
-                    continue;
-                }
+                ) {
+                    Err(error) => {
+                        eprintln!("{} {error:#}", style("  failed:").red().bold());
+                        log.record(f, None, "failed", &format!("{error:#}"))?;
+                        failed += 1;
+                        continue;
+                    }
+                    Ok(Some((s, ep_title))) => rename::render_episode(
+                        &format_episode,
+                        &rename::EpisodeVars {
+                            series: &s.name,
+                            year: s.first_air_year,
+                            season: *season,
+                            episode: *episode,
+                            episode_end: *episode_end,
+                            episode_title: &ep_title,
+                            ext,
+                        },
+                        lower,
+                        scene,
+                    ),
+                    Ok(None) => {
+                        println!("{}", style("  skipped (no match chosen)").yellow());
+                        log.record(f, None, "skipped", "no series match chosen")?;
+                        skipped += 1;
+                        continue;
+                    }
+                },
             },
         };
 
@@ -302,29 +322,33 @@ pub(crate) fn run_with_client<C: MetadataProvider>(
             }
         }
 
-        if plan.destination.exists() {
-            println!(
-                "{} destination already exists; original left unchanged",
-                style("  skipped:").yellow().bold()
-            );
-            log.record_group(&plan, "skipped", "destination already exists")?;
-            skipped += 1 + plan.subtitles.len();
-            continue;
-        }
-
-        if let Some(subtitle) = plan
-            .subtitles
-            .iter()
-            .find(|subtitle| std::fs::symlink_metadata(&subtitle.destination).is_ok())
-        {
-            println!(
-                "{} subtitle destination already exists; entire group left unchanged: {}",
-                style("  skipped:").yellow().bold(),
-                subtitle.destination.display()
-            );
-            log.record_group(&plan, "skipped", "a subtitle destination already exists")?;
-            skipped += 1 + plan.subtitles.len();
-            continue;
+        match group_conflict(&plan) {
+            Ok(Some(conflict)) => {
+                let reason = if conflict == plan.destination {
+                    println!(
+                        "{} destination already exists; original left unchanged",
+                        style("  skipped:").yellow().bold()
+                    );
+                    "destination already exists"
+                } else {
+                    println!(
+                        "{} subtitle destination already exists; entire group left unchanged: {}",
+                        style("  skipped:").yellow().bold(),
+                        conflict.display()
+                    );
+                    "a subtitle destination already exists"
+                };
+                log.record_group(&plan, "skipped", reason)?;
+                skipped += 1 + plan.subtitles.len();
+                continue;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("{} {error:#}", style("  failed:").red().bold());
+                log.record_group(&plan, "failed", &format!("{error:#}"))?;
+                failed += 1 + plan.subtitles.len();
+                continue;
+            }
         }
 
         if !batch && !args.dry_run {
@@ -413,6 +437,53 @@ pub(crate) fn resolve_bool(enabled: bool, disabled: bool, configured: Option<boo
     } else {
         configured.unwrap_or(false)
     }
+}
+
+/// Match only an exact source stem or the corrected output itself. The latter
+/// makes reruns safe even when a provider uses different episode numbers.
+fn saved_episode_correction(
+    corrections: &[config::EpisodeCorrection],
+    stem: &str,
+    ext: &str,
+    template: &str,
+    lower: bool,
+    scene: bool,
+) -> Result<Option<String>> {
+    let mut matched = None;
+    for correction in corrections {
+        anyhow::ensure!(
+            !correction.source_stem.trim().is_empty()
+                && !correction.series.trim().is_empty()
+                && !correction.episode_title.trim().is_empty()
+                && correction.season > 0 && correction.episode > 0,
+            "episode corrections require nonempty source_stem, series and episode_title, and positive season/episode numbers"
+        );
+        let name = rename::render_episode(
+            template,
+            &rename::EpisodeVars {
+                series: &correction.series,
+                year: None,
+                season: correction.season,
+                episode: correction.episode,
+                episode_end: None,
+                episode_title: &correction.episode_title,
+                ext,
+            },
+            lower,
+            scene,
+        );
+        let output_stem = Path::new(&name)
+            .file_stem()
+            .and_then(|value| value.to_str());
+        if stem == correction.source_stem || output_stem == Some(stem) {
+            anyhow::ensure!(
+                matched.is_none(),
+                "multiple saved episode corrections match this filename; file left unchanged"
+            );
+            matched = Some(name);
+        }
+    }
+    Ok(matched)
 }
 
 pub(crate) fn resolve_episode_api(

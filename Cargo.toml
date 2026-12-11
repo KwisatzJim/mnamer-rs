@@ -29,7 +29,7 @@ walkdir = "2.4.0"
 dialoguer = "0.11.0"
 console = "0.15.8"
 directories = "5.0.1"
-tempfile = "3.10.1"
+tempfile = "3.27.0"
 
 [profile.release]
 lto = true
