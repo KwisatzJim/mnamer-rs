@@ -1,0 +1,10 @@
+# Copy this example to a separate config file and edit it for the episode.
+# source_stem is the original filename without the extension.
+format_episode = "{series} - s{season}e{episode_range} - {episode_title}{ext}"
+
+[[episode_corrections]]
+source_stem = "Frontline.S44E09.Scammed"
+series = "Frontline"
+season = 2026
+episode = 9
+episode_title = "Scammed"
